@@ -10,7 +10,7 @@
 
 基于 **Spring Boot 3 + Spring AI** 的电商优惠 AI 购物助手后端：ReAct 智能体 + RAG 知识库检索 + 工具调用（含联网/文件处理）+ 多轮记忆 + 优惠券计算，配合 MySQL 业务库与 PostgreSQL(pgvector) 向量库。
 
-> 仓库包含后端工程（`backend/`）、前端工程（`vue-discount-web/`）、数据库脚本（`sql/`），以及部署运维脚本（`docker/`、`.tools/preflight.ps1`）。前端与后端并行开发中，`vue-discount-web/` 目前**尚未构建出 `dist/`**，所以 Docker 编排里的 `web` 服务仍是占位容器，见 [§10 已知限制](#10-已知限制)。
+> 仓库包含后端工程（`backend/`）、前端工程（`vue-discount-web/`）、数据库脚本（`sql/`），以及容器化部署脚本（`docker/`）。本机开发/自检脚本放在 `.tools/`，不随仓库提交。前端与后端并行开发中，`vue-discount-web/` 目前**尚未构建出 `dist/`**，所以 Docker 编排里的 `web` 服务仍是占位容器，见 [§10 已知限制](#10-已知限制)。
 
 ---
 
@@ -79,12 +79,12 @@ ai电商优惠系统/
 │   └── src/                      # api/ components/ layouts/ lib/ router/ stores/ styles/ types/ views/
 │       └── (dist/ 尚未构建，见 §10)
 │
-├── sql/                          # 数据库脚本（本次未改动）
+├── sql/                          # 数据库脚本
 │   ├── schema-mysql.sql          # MySQL 业务库建表（19 张表，幂等但会 DROP 重建）
 │   ├── data-init.sql             # 初始化数据（类目/商品/优惠规则/券模板/权限点）
 │   └── pgvector-init.sql         # PostgreSQL 向量库（vector 扩展 + vector_store + HNSW）
 │
-├── docker/                       # 【本次新增】容器化部署
+├── docker/                       # 【新增】容器化部署
 │   ├── Dockerfile                # 后端镜像：多阶段构建（Maven 构建 → JRE 运行）
 │   ├── .dockerignore             # 构建上下文忽略规则（需复制到仓库根才生效，见文件头说明）
 │   ├── docker-compose.yml        # 6 服务编排：mysql / pgvector / redis / backend / web / nginx
@@ -94,7 +94,7 @@ ai电商优惠系统/
 │
 ├── .tools/                       # 本机开发工具链（已被 .gitignore 忽略）
 │   ├── build.ps1                 # 构建脚本（固定 JDK/Maven，走本地仓库 + 阿里云镜像）
-│   ├── preflight.ps1             # 【本次新增】环境就绪自检（纯 ASCII，PS 5.1 兼容）
+│   ├── preflight.ps1             # 【新增】环境就绪自检（纯 ASCII，PS 5.1 兼容）
 │   ├── e2e.ps1                   # 端到端验收（自动启停后端 + 真实 LLM 调用）
 │   ├── settings.xml              # Maven settings（镜像源）
 │   ├── jars/                     # 依赖 jar 集合（preflight 的 JDBC 探针从这里取驱动）
