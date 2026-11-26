@@ -1,0 +1,33 @@
+﻿# ---- 构建与工具链（不入库） ----
+.tools/
+target/
+*.class
+*.log
+
+# ---- 运行时数据 ----
+data/
+logs/
+downloads/
+*.pdf
+
+# ---- 前端 ----
+node_modules/
+dist/
+.vite/
+npm-cache/
+
+# ---- IDE ----
+.idea/
+*.iml
+.vscode/
+
+# ---- 环境变量（含密钥） ----
+.env
+.env.local
+.env.*.local
+
+# ---- 系统 ----
+Thumbs.db
+.DS_Store
+!.env.example
+

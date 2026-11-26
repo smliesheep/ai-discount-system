@@ -1,0 +1,300 @@
+# =============================================================================
+# AI 智能电商优惠系统 - Docker Compose 编排（6 服务）
+#
+# 服务清单：
+#   1) mysql     8.0                      业务库 ai_shop（19 张表）
+#   2) pgvector  pgvector/pgvector:pg16   向量库 ai_shop_vector（vector_store + HNSW）
+#   3) redis     7-alpine                 缓存（可选：CACHE_TYPE=local 时用不到，但保留服务）
+#   4) backend   docker/Dockerfile 构建     Spring Boot 应用，端口 8080
+#   5) web       nginx:alpine（占位）       前端静态资源容器（见下方注释，前端工程尚未入库）
+#   6) nginx     nginx:alpine             统一入口：/ -> web，/api -> backend（含 SSE 专用 location）
+#
+# 【使用步骤】
+#   1. 复制环境变量模板（compose 的 ${VAR} 插值读取的就是 docker/.env）：
+#        Copy-Item docker\.env.example docker\.env
+#   2. 编辑 docker\.env，至少填好 DEEPSEEK_API_KEY（或 DASHSCOPE_API_KEY）
+#   3. 在仓库根目录启动：
+#        docker compose -f docker/docker-compose.yml up -d --build
+#   4. 验证：
+#        docker compose -f docker/docker-compose.yml ps
+#        curl http://localhost/actuator/health        （或浏览器打开 http://localhost）
+#        curl http://localhost/api/ai/kb/health
+#   5. 停止 / 清库：
+#        docker compose -f docker/docker-compose.yml down
+#        docker compose -f docker/docker-compose.yml down -v   （-v 连数据卷一起删，谨慎）
+#
+# 【注意事项】
+#   * backend 的构建上下文是仓库根目录（context: ..），因为 Dockerfile 要 COPY backend/。
+#   * dockerfile 路径是相对「构建上下文」的，所以写作 docker/Dockerfile。
+#   * Docker 只认构建上下文根目录下的 .dockerignore；本仓库的规则在 docker/.dockerignore，
+#     构建前建议执行一次：Copy-Item docker\.dockerignore .dockerignore（详见该文件说明）。
+#   * MySQL / PostgreSQL 的初始化脚本只在数据卷「首次创建」时执行；改了 sql/ 后要重跑，
+#     必须 down -v 清掉数据卷（否则看到的是旧结构）。
+#   * 宿主机端口冲突：若本机已装 MySQL(3306)/PostgreSQL(5432)/Redis(6379)，
+#     把 docker/.env 里的 *_HOST_PORT 改成 3307/5433/6380 等空闲端口即可，
+#     容器之间仍走服务名 + 容器内标准端口，互不影响。
+#   * 所有密码/密钥统一从 docker/.env 注入，不要写死在本文件里。
+# =============================================================================
+
+name: ai-discount-shop
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # 1) MySQL：业务库（用户/权限/商品/优惠/订单/知识库/AI 会话等 19 张表）
+  # ---------------------------------------------------------------------------
+  mysql:
+    image: mysql:8.0
+    container_name: ai-shop-mysql
+    restart: unless-stopped
+    # utf8mb4：商品名/知识库内容含中文与 emoji，必须用 utf8mb4 而不是 utf8
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      # root 口令与后端 DB_PASSWORD 保持一致，避免两处各改一遍
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-123456}
+      # 建库 + 让 /docker-entrypoint-initdb.d 下的脚本默认作用在该库上
+      # （sql/schema-mysql.sql 与 data-init.sql 内部没有 CREATE DATABASE/USE，依赖该默认库）
+      MYSQL_DATABASE: ai_shop
+      TZ: Asia/Shanghai
+    ports:
+      # 宿主机调试用；后端容器内不走这里，而是通过服务名 mysql:3306 直连
+      - "${MYSQL_HOST_PORT:-3306}:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      # 初始化脚本：按文件名前缀顺序执行，且仅在数据卷为空时执行一次
+      - ../sql/schema-mysql.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ../sql/data-init.sql:/docker-entrypoint-initdb.d/02-data-init.sql:ro
+    healthcheck:
+      # mysqladmin ping 只证明「服务能应答」，但比端口监听更接近真实可用；
+      # 首次启动要初始化数据，start_period 给足 30s。
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - ai-shop-net
+
+  # ---------------------------------------------------------------------------
+  # 2) PostgreSQL + pgvector：向量库 ai_shop_vector（vector_store 表 + HNSW 索引）
+  # ---------------------------------------------------------------------------
+  pgvector:
+    # 该镜像已内置 vector 扩展（另有 uuid-ossp，pgvector-init.sql 两个都会 CREATE EXTENSION）
+    image: pgvector/pgvector:pg16
+    container_name: ai-shop-pgvector
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PG_USER:-postgres}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-123456}
+      POSTGRES_DB: ${PG_DATABASE:-ai_shop_vector}
+      TZ: Asia/Shanghai
+    ports:
+      - "${PG_HOST_PORT:-5432}:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      # 初始化脚本：CREATE EXTENSION vector + 建 vector_store(VECTOR(1024)) + HNSW 索引
+      - ../sql/pgvector-init.sql:/docker-entrypoint-initdb.d/01-pgvector-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks:
+      - ai-shop-net
+
+  # ---------------------------------------------------------------------------
+  # 3) Redis：缓存后端（app.cache.type=redis 时生效；=local 时本服务不参与业务）
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: ai-shop-redis
+    restart: unless-stopped
+    # 默认无密码（与 application.yml 中 REDIS_PASSWORD 默认空一致）。
+    # 若要启用密码：在 docker/.env 设置 REDIS_PASSWORD，并把下面 command 换成
+    #   command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD}"]
+    # healthcheck 也要相应改成带 -a 的写法，否则 ping 会返回 NOAUTH。
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - ai-shop-net
+
+  # ---------------------------------------------------------------------------
+  # 4) backend：Spring Boot 应用（discount-ai-shop.jar，内嵌 Tomcat）
+  # ---------------------------------------------------------------------------
+  backend:
+    build:
+      # 上下文必须是仓库根目录：Dockerfile 需要 COPY backend/ 下 6 个模块的 pom 与源码
+      context: ..
+      # dockerfile 路径相对构建上下文，所以是 docker/Dockerfile 而不是 Dockerfile
+      dockerfile: docker/Dockerfile
+    image: ai-shop-backend:1.0.0
+    container_name: ai-shop-backend
+    restart: unless-stopped
+    depends_on:
+      # 等 three 个基础设施「真正健康」再启动，避免应用启动期连接失败直接退出
+      mysql:
+        condition: service_healthy
+      pgvector:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      TZ: Asia/Shanghai
+
+      # ---- 业务库 MySQL（application.yml: spring.datasource.*）----
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_USER: ${DB_USER:-root}
+      DB_PASSWORD: ${DB_PASSWORD:-123456}
+      # SPRING_DATASOURCE_URL 会整体覆盖 application.yml 中用 DB_HOST 拼出的默认 URL，
+      # 这里显式指向服务名 mysql，并保留与本地一致的连接参数（时区/UTF-8/批量重写）。
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/ai_shop?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false&rewriteBatchedStatements=true"
+
+      # ---- 向量库 PostgreSQL（application.yml: app.vector.datasource.*）----
+      # 关键：Spring Boot 松散绑定下 app.vector.datasource.jdbc-url
+      #       对应的环境变量名就是 APP_VECTOR_DATASOURCE_JDBC_URL（连字符 -> 下划线，全大写）。
+      APP_VECTOR_DATASOURCE_JDBC_URL: "jdbc:postgresql://pgvector:5432/${PG_DATABASE:-ai_shop_vector}"
+      PG_HOST: pgvector
+      PG_PORT: "5432"
+      PG_USER: ${PG_USER:-postgres}
+      PG_PASSWORD: ${PG_PASSWORD:-123456}
+      PG_DATABASE: ${PG_DATABASE:-ai_shop_vector}
+
+      # ---- 缓存（local 无需 Redis；redis 则连下面的 redis 服务）----
+      CACHE_TYPE: ${CACHE_TYPE:-local}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+
+      # ---- AI Provider 选择 ----
+      # chat      : deepseek | qwen | openai | none
+      # embedding : qwen | openai | none
+      AI_CHAT_PROVIDER: ${AI_CHAT_PROVIDER:-deepseek}
+      AI_EMBEDDING_PROVIDER: ${AI_EMBEDDING_PROVIDER:-none}
+      AI_PROVIDER: ${AI_PROVIDER:-deepseek}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-1024}
+      AI_MODEL_PRIMARY: ${AI_MODEL_PRIMARY:-deepseek-chat}
+      AI_MODEL_FALLBACK: ${AI_MODEL_FALLBACK:-deepseek-chat}
+      AI_MODEL_CHEAP: ${AI_MODEL_CHEAP:-deepseek-chat}
+
+      # ---- API Key（有 Key 才能真实调用模型；缺失时把对应 provider 设为 none）----
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      DEEPSEEK_CHAT_MODEL: ${DEEPSEEK_CHAT_MODEL:-deepseek-chat}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      QWEN_CHAT_MODEL: ${QWEN_CHAT_MODEL:-qwen-max}
+      QWEN_EMBEDDING_MODEL: ${QWEN_EMBEDDING_MODEL:-text-embedding-v3}
+
+      # ---- 安全（生产必须替换为随机长串）----
+      JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret-change-me-please-32chars}
+      FILE_SIGN_SECRET: ${FILE_SIGN_SECRET:-dev-sign-secret-change-me}
+      ADMIN_DEFAULT_PASSWORD: ${ADMIN_DEFAULT_PASSWORD:-Admin@123}
+      # 前端来源，逗号分隔（浏览器直连时需要；经 nginx 同源代理时可只留 localhost）
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,http://localhost:5173}
+
+      # ---- 文件沙箱（与下方具名卷挂载点保持一致）----
+      FILE_SANDBOX: /app/data/files
+      FILE_BASE_URL: ${FILE_BASE_URL:-http://localhost/api/file}
+
+      # ---- 联网搜索工具（可选，留空即禁用搜索类工具）----
+      SEARCH_API_URL: ${SEARCH_API_URL:-}
+      SEARCH_API_KEY: ${SEARCH_API_KEY:-}
+    ports:
+      # 直连后端调试用（8080）；生产流量建议只走 nginx 的 80
+      - "${BACKEND_HOST_PORT:-8080}:8080"
+    volumes:
+      # 上传/生成的文件持久化：容器重建不丢（app.file.sandbox-root=/app/data/files）
+      - backend-files:/app/data/files
+    # 未配置 healthcheck：运行时镜像只有 JRE，不含 curl/wget。
+    # 需要探头时用：docker exec ai-shop-backend java -version 之外，建议直接
+    # GET http://localhost:8080/actuator/health，或改用 .tools/preflight.ps1。
+    networks:
+      - ai-shop-net
+
+  # ---------------------------------------------------------------------------
+  # 5) web：前端静态资源容器（占位）
+  # ---------------------------------------------------------------------------
+  # 【现状】前端工程位于 vue-discount-web/（Vue 3.5 + Vite 5 + TypeScript +
+  # Element Plus + Tailwind + Pinia；dev 端口 5173，`/api` 代理到 8080，
+  # `npm run build` 产物在 vue-discount-web/dist）。该工程与后端并行开发中，
+  # 目前尚未构建出 dist/，所以本服务按部署约定先用 nginx:alpine 占位：
+  # 它显示 nginx 默认欢迎页，仅用于跑通「nginx -> web」这条链路。
+  #
+  # 前端产物接入方式（二选一）：
+  #   A. 多阶段构建（推荐）：新建 docker/web.Dockerfile
+  #        FROM node:20-alpine AS build
+  #        WORKDIR /app
+  #        COPY vue-discount-web/package*.json ./
+  #        RUN npm ci
+  #        COPY vue-discount-web/ ./
+  #        RUN npm run build          # 产出 /app/dist
+  #        FROM nginx:alpine
+  #        COPY --from=build /app/dist /usr/share/nginx/html
+  #      然后把本服务的 image 换成 build: { context: .., dockerfile: docker/web.Dockerfile }
+  #   B. 本机构建后灌入具名卷（需 web 服务在运行）：
+  #        cd vue-discount-web; npm ci; npm run build
+  #        docker compose -f docker/docker-compose.yml cp vue-discount-web/dist/. web:/usr/share/nginx/html
+  #      也可用 docker cp vue-discount-web\dist\. ai-shop-web:/usr/share/nginx/html
+  web:
+    image: nginx:alpine
+    container_name: ai-shop-web
+    restart: unless-stopped
+    volumes:
+      # 具名卷：首次创建时会从镜像内 /usr/share/nginx/html 初始化默认页面，
+      # 之后把构建产物放进来即可（方式 A 则由镜像直接提供，无需该卷）。
+      - web-html:/usr/share/nginx/html
+    networks:
+      - ai-shop-net
+
+  # ---------------------------------------------------------------------------
+  # 6) nginx：统一入口（80）
+  #    /                    -> web:80        前端静态
+  #    /api/ai/chat/stream  -> backend:8080  SSE 逐字输出（关闭缓冲，见 nginx.conf）
+  #    /api/file/           -> backend:8080  上传下载，长超时
+  #    /api/                -> backend:8080  其余业务接口
+  # ---------------------------------------------------------------------------
+  nginx:
+    image: nginx:alpine
+    container_name: ai-shop-nginx
+    restart: unless-stopped
+    depends_on:
+      # nginx 启动时会解析 proxy_pass 的主机名，两个上游容器必须先创建，
+      # 否则报 "host not found in upstream"（只要容器存在即可，无需应用就绪）
+      - backend
+      - web
+    ports:
+      - "${NGINX_HOST_PORT:-80}:80"
+    volumes:
+      # 整份 nginx.conf 覆盖（不是 conf.d 片段），内含 SSE 专用 location
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - ai-shop-net
+
+# -----------------------------------------------------------------------------
+# 具名卷：数据持久化（down 不删，down -v 才删）
+# -----------------------------------------------------------------------------
+volumes:
+  mysql-data:      # MySQL 数据目录 /var/lib/mysql
+  pg-data:         # PostgreSQL 数据目录 /var/lib/postgresql/data
+  redis-data:      # Redis AOF/RDB /data
+  backend-files:   # 后端文件沙箱 /app/data/files（上传件、导出 PDF 等）
+  web-html:        # 前端静态资源 /usr/share/nginx/html
+
+# -----------------------------------------------------------------------------
+# 自定义桥接网络：容器间用「服务名」互相访问（mysql / pgvector / redis / backend / web）
+# -----------------------------------------------------------------------------
+networks:
+  ai-shop-net:
+    driver: bridge

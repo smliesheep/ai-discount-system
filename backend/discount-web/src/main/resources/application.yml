@@ -1,0 +1,335 @@
+# ============================================================================
+# AI 智能电商优惠系统 - 主配置
+# 对应《开发设计文档》9.1
+#
+# 双 Provider 切换（见 ai/model 章节）：
+#   app.ai.active-provider = deepseek  → DeepSeek 对话 + 通义千问 Embedding
+#   app.ai.active-provider = qwen      → 通义千问 对话 + 通义千问 Embedding
+# 切换时还需同步调整 spring.ai.*.chat.enabled / embedding.enabled（见文末注释）。
+# ============================================================================
+server:
+  port: 8080
+  servlet:
+    encoding:
+      charset: UTF-8
+      force: true
+    context-path: /
+  tomcat:
+    max-http-form-post-size: 50MB
+    threads:
+      max: 200
+
+spring:
+  application:
+    name: ai-discount-shop
+  profiles:
+    active: dev
+  main:
+    banner-mode: console
+    allow-bean-definition-overriding: false
+
+  # ---------------- 业务库 MySQL ----------------
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/ai_shop?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false&rewriteBatchedStatements=true
+    username: ${DB_USER:root}
+    password: ${DB_PASSWORD:123456}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+      connection-timeout: 30000
+      pool-name: shop-hikari
+
+  # ---------------- 缓存（Redis 可选） ----------------
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      database: 0
+      timeout: 3000ms
+      lettuce:
+        pool:
+          max-active: 16
+          max-idle: 8
+          min-idle: 0
+
+  # ---------------- 上传限制 ----------------
+  servlet:
+    multipart:
+      max-file-size: 20MB
+      max-request-size: 25MB
+
+  # ==========================================================================
+  # Spring AI：Provider 选择
+  #
+  # 本系统不使用 Spring AI 的 ChatModel/EmbeddingModel 自动装配，而是由
+  # com.discount.ai.ai.config.AiProviderConfig 显式装配，原因见该类注释：
+  # DashScope 的自动装配不遵守 spring.ai.model.* 选择器，且同时启用两个 Provider
+  # 会产生两个 ChatModel，使 ChatClient.Builder（@ConditionalOnSingleCandidate）不创建。
+  #
+  # 实际生效的开关在 app.ai.provider.*（见文件末尾），本节只保留连接参数。
+  # ==========================================================================
+  ai:
+    # ---- OpenAI 兼容协议（DeepSeek / 标准 OpenAI）----
+    openai:
+      api-key: ${DEEPSEEK_API_KEY:${OPENAI_API_KEY:}}
+      base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
+      chat:
+        options:
+          model: ${DEEPSEEK_CHAT_MODEL:deepseek-chat}
+          temperature: 0.3
+          max-tokens: 2048
+      embedding:
+        options:
+          model: ${EMBEDDING_MODEL:text-embedding-3-small}
+
+    # ---- 通义千问（DashScope）----
+    dashscope:
+      api-key: ${DASHSCOPE_API_KEY:}
+      base-url: ${DASHSCOPE_BASE_URL:https://dashscope.aliyuncs.com}
+      chat:
+        options:
+          model: ${QWEN_CHAT_MODEL:qwen-max}
+          temperature: 0.3
+          max-tokens: 2048
+      embedding:
+        options:
+          model: ${QWEN_EMBEDDING_MODEL:text-embedding-v3}
+          dimensions: ${EMBEDDING_DIMENSIONS:1024}
+
+    chat:
+      memory:
+        repository:
+          jdbc:
+            # MySQL 非嵌入式库，必须显式 always 才会自动建表 SPRING_AI_CHAT_MEMORY
+            initialize-schema: always
+
+    # ========================================================================
+    # MCP（见《开发设计文档》7.6）—— client 与 server 必须放在同一个 mcp 键下，
+    # 否则 YAML 会出现重复键 "mcp" 导致启动失败（SnakeYAML DuplicateKeyException）。
+    #
+    # 【客户端】默认启用：联网搜索 / 网页抓取 / PDF 生成 / 资源下载
+    # 这四项外部能力<b>不在本进程内实现</b>，而是由独立的能力服务
+    # （backend/discount-mcp-tools，默认 http://localhost:8090/sse）通过 MCP 提供。
+    # 连不上时不影响启动，只是智能体暂时没有联网能力（本地库内工具仍可用）。
+    #
+    # 【服务端】默认 enabled: false —— 对外暴露能力需显式决策。启用后可用
+    # MCP Inspector 连接：SSE 端点 /mcp/sse，消息端点 /mcp/sse/message；
+    # 对外工具（均只读）：promotionCalc / productQuery / effectivePromotions。
+    # ========================================================================
+    mcp:
+      client:
+        enabled: ${MCP_CLIENT_ENABLED:true}
+        name: ai-discount-shop-mcp-client
+        version: 1.0.0
+        type: SYNC
+        initialized: true
+        request-timeout: 10s
+        # 远端服务型 MCP Server（SSE）：外部能力服务
+        sse:
+          connections:
+            capability-tools:
+              url: ${MCP_TOOLS_URL:http://localhost:8090}
+              sse-endpoint: /sse
+
+      server:
+        enabled: ${MCP_SERVER_ENABLED:false}
+        name: ai-discount-shop-mcp-server
+        version: 1.0.0
+        type: SYNC
+        sse-endpoint: /mcp/sse
+        sse-message-endpoint: /mcp/sse/message
+        instructions: "AI 电商优惠系统的能力接口：优惠叠加计算、商品查询、有效优惠列表。全部只读。"
+        capabilities:
+          tool: true
+          resource: false
+          prompt: false
+
+# ============================================================================
+# 业务配置
+# ============================================================================
+app:
+  # ==========================================================================
+  # 模型 Provider 选择（由 AiProviderConfig 的 @ConditionalOnProperty 读取）
+  #
+  # 注意属性名必须与两个注解中的 name 完全一致：app.provider.chat / app.provider.embedding。
+  # 环境变量映射（Spring Boot 松散绑定）：
+  #   AI_CHAT_PROVIDER      -> app.provider.chat
+  #   AI_EMBEDDING_PROVIDER -> app.provider.embedding
+  #
+  # 可选值：
+  #   chat      : deepseek | qwen | openai | none
+  #   embedding : qwen | openai | none
+  # 说明：DeepSeek 不提供 embedding 接口，因此用 deepseek 做对话时 RAG 仍需
+  #       DashScope Key；没有该 Key 就设 embedding 为 none（正常启动但关闭向量检索）。
+  # ==========================================================================
+  provider:
+    chat: ${AI_CHAT_PROVIDER:deepseek}
+    embedding: ${AI_EMBEDDING_PROVIDER:none}
+
+  # 缓存后端：local（无需 Redis）| redis
+  cache:
+    type: ${CACHE_TYPE:local}
+
+  # MCP 服务端开关（见下方 spring.ai.mcp.server 配置）
+  mcp:
+    server:
+      enabled: ${MCP_SERVER_ENABLED:false}
+
+  # 向量库数据源（PostgreSQL + pgvector），独立于业务库
+  vector:
+    dimensions: ${EMBEDDING_DIMENSIONS:1024}
+    datasource:
+      driver-class-name: org.postgresql.Driver
+      jdbc-url: jdbc:postgresql://${PG_HOST:localhost}:${PG_PORT:5432}/${PG_DATABASE:ai_shop_vector}
+      username: ${PG_USER:postgres}
+      password: ${PG_PASSWORD:123456}
+      maximum-pool-size: 10
+      minimum-idle: 2
+      pool-name: vector-hikari
+
+  cors:
+    allowed-origins: ${CORS_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
+
+  file:
+    sandbox-root: ${FILE_SANDBOX:./data/files}
+    public-base-url: ${FILE_BASE_URL:http://localhost:8080/api/file}
+    sign-secret: ${FILE_SIGN_SECRET:dev-sign-secret-change-me}
+    sign-expire-minutes: 60
+
+  init:
+    # 启动时把 admin 口令写成 BCrypt 密文（默认 Admin@123）
+    admin-username: admin
+    admin-default-password: ${ADMIN_DEFAULT_PASSWORD:Admin@123}
+
+  ai:
+    active-provider: ${AI_PROVIDER:deepseek}
+    # 模型名：由 spring.ai.openai.chat.options.model / spring.ai.dashscope.chat.options.model 决定，
+    # 这里只保留 Agent 运行时参数
+    models:
+      primary: ${AI_MODEL_PRIMARY:deepseek-chat}
+      fallback: ${AI_MODEL_FALLBACK:deepseek-chat}
+      cheap: ${AI_MODEL_CHEAP:deepseek-chat}
+    chat:
+      max-tool-rounds: 6
+      request-timeout-ms: 120000
+      stream-timeout-ms: 180000
+      tools-enabled: true
+    memory:
+      max-messages: 20
+    rag:
+      top-k: 5
+      similarity-threshold: 0.35
+      multi-query-count: 3
+      rewrite-enabled: true
+      multi-query-enabled: true
+      chunk-size: 800
+      min-chunk-size-chars: 350
+      chunk-overlap: 100
+      etl-batch-size: 50
+    tool:
+      web-search-timeout-ms: 8000
+      web-fetch-timeout-ms: 10000
+      max-download-bytes: 20971520
+      max-pdf-rows: 200
+      user-agent: "Mozilla/5.0 (compatible; AiDiscountShop/1.0)"
+      search-api-url: ${SEARCH_API_URL:}
+      search-api-key: ${SEARCH_API_KEY:}
+      fetch-allow-domains:
+        - taobao.com
+        - tmall.com
+        - jd.com
+        - pinduoduo.com
+        - suning.com
+        - vip.com
+        - baidu.com
+        - wikipedia.org
+        - zhihu.com
+        - news.cn
+      download-allow-domains:
+        - taobao.com
+        - jd.com
+        - gov.cn
+        - wikipedia.org
+        - baidu.com
+      download-allow-extensions:
+        - pdf
+        - csv
+        - xlsx
+        - txt
+        - docx
+        - png
+        - jpg
+    quota:
+      daily-token-limit: ${AI_DAILY_TOKEN_LIMIT:0}   # 0 或负数 = 不限量
+
+# ============================================================================
+# Sa-Token 鉴权
+# ============================================================================
+sa-token:
+  token-name: Authorization
+  token-prefix: Bearer
+  timeout: 604800
+  active-timeout: -1
+  is-concurrent: true
+  is-share: false
+  # 关键：Sa-Token 默认 maxLoginCount=12 —— 同一账号第 13 次登录会"踹掉"最早一次的会话。
+  # 配合 is-concurrent=true（允许多端登录）就会出现"用户用着用着突然 401"的诡异现象，
+  # 且极难复现（取决于登录历史）。实测已复现：同一 token 在会话中途失效。
+  # 这里设为 -1 表示不限制同时在线数；如需限制，应改为"踢掉最旧会话但保留当前"并配合前端提示。
+  max-login-count: -1
+  jwt-secret-key: ${JWT_SECRET:dev-jwt-secret-change-me-please-32chars}
+  # token-style 只允许 uuid / simple-uuid / random-32 / random-64 / random-128 / tik。
+  # 切勿写 jwt —— Sa-Token 会报"配置的 tokenStyle 值无效"并回退默认值；
+  # 若此时容器里又存在 StpLogicJwtForSimple，就会造成"签发与校验逻辑错配"，
+  # 表现为同一 token 部分接口通过、部分被判未登录，极难定位。
+  # 本项目采用 uuid + Sa-Token 默认 DAO（内存）。
+  # 约束：token 存内存，服务重启即失效；多实例部署必须引入 sa-token-redis 把 token 存 Redis。
+  token-style: uuid
+  is-log: true
+
+# ============================================================================
+# MyBatis-Plus
+# ============================================================================
+mybatis-plus:
+  mapper-locations: classpath*:mapper/**/*.xml
+  type-aliases-package: com.discount.ai.model.entity
+  configuration:
+    map-underscore-to-camel-case: true
+    call-setters-on-nulls: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: auto
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+# ============================================================================
+# 监控
+# ============================================================================
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+  health:
+    redis:
+      enabled: false
+
+# ============================================================================
+# 日志
+# ============================================================================
+logging:
+  level:
+    root: info
+    com.discount.ai: info
+    org.springframework.ai: info
+    org.springframework.ai.openai: debug
+    org.mybatis: warn
+  pattern:
+    console: "%d{HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n"

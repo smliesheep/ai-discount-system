@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.discount.ai</groupId>
+        <artifactId>discount-ai-shop</artifactId>
+        <version>1.0.0</version>
+    </parent>
+
+    <artifactId>discount-ai</artifactId>
+    <name>discount-ai</name>
+    <description>AI 能力层：通义千问接入 / 记忆持久化 / RAG 知识库 / 工具调用 / ReAct / MCP</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.discount.ai</groupId>
+            <artifactId>discount-service</artifactId>
+        </dependency>
+
+        <!-- Spring AI Alibaba：通义千问 -->
+        <dependency>
+            <groupId>com.alibaba.cloud.ai</groupId>
+            <artifactId>spring-ai-alibaba-starter-dashscope</artifactId>
+        </dependency>
+
+        <!--
+            OpenAI 兼容协议：DeepSeek（https://api.deepseek.com）与 DashScope 兼容模式都走这个 starter。
+            与上面的 DashScope starter 通过 yml 中的 *.chat.enabled / *.embedding.enabled 互斥启用，
+            因此两个 Provider 可以同时存在于依赖里而不会产生重复的 ChatModel Bean。
+        -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-model-openai</artifactId>
+        </dependency>
+
+        <!-- RAG 模块化组件 -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-rag</artifactId>
+        </dependency>
+
+        <!-- PGvector 向量库 -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-vector-store-pgvector</artifactId>
+        </dependency>
+
+        <!-- 记忆持久化（关系库） -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-model-chat-memory-repository-jdbc</artifactId>
+        </dependency>
+
+        <!-- MCP 客户端：接入外部 MCP Server 的工具 -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-mcp-client</artifactId>
+        </dependency>
+
+        <!--
+            MCP 服务端：把本系统的优惠计算/商品查询能力以 MCP 协议对外暴露，
+            供其他 AI 应用复用（见《开发设计文档》7.6.2）。
+            用 webmvc 变体，与项目既有的 Spring MVC（非 WebFlux）技术栈一致。
+        -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-mcp-server-webmvc</artifactId>
+        </dependency>
+
+        <!-- 文本分块（ETL） -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-model</artifactId>
+        </dependency>
+
+        <!-- 工具：网页抓取 / PDF 生成 -->
+        <dependency>
+            <groupId>org.jsoup</groupId>
+            <artifactId>jsoup</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.itextpdf</groupId>
+            <artifactId>kernel</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.itextpdf</groupId>
+            <artifactId>layout</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.itextpdf</groupId>
+            <artifactId>font-asian</artifactId>
+        </dependency>
+    </dependencies>
+</project>

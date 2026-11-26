@@ -1,0 +1,126 @@
+# ============================================================================
+# 外部能力 MCP 服务（discount-mcp-tools）
+#
+# 职责：把「联网搜索 / 网页抓取 / PDF 生成 / 资源下载」以 MCP 协议对外提供。
+# 主应用（AI 智能体）作为 MCP 客户端通过 SSE 接入，不再把这些能力编译进自己。
+# ============================================================================
+server:
+  port: ${MCP_TOOLS_PORT:8090}
+
+spring:
+  application:
+    name: discount-capability-mcp
+  # 本服务不需要对话与向量能力，显式关闭所有模型 Provider
+  ai:
+    mcp:
+      server:
+        enabled: true
+        name: discount-capability-mcp
+        version: 1.0.0
+        type: SYNC
+        sse-endpoint: /sse
+        sse-message-endpoint: /sse/message
+        instructions: >-
+          外部能力服务：联网搜索（webSearch）、网页正文抓取（webPageFetch）、
+          PDF 生成（pdfGenerate）、资源下载（resourceDownload）。全部只读或落本地沙箱。
+        capabilities:
+          tool: true
+          resource: false
+          prompt: false
+  # 业务库：PDF 与下载记录需要写入 ai_file_record，因此复用同一 MySQL
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/${DB_NAME:ai_shop}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+    username: ${DB_USER:root}
+    password: ${DB_PASSWORD:123456}
+    hikari:
+      pool-name: mcp-tools-hikari
+      maximum-pool-size: 5
+      minimum-idle: 1
+      connection-timeout: 5000
+
+app:
+  provider:
+    chat: none
+    embedding: none
+  cache:
+    type: ${CACHE_TYPE:local}
+  # 向量数据源：本服务不使用，但 dao 模块的配置类会读取这些键，
+  # 因此给出可用值（@Lazy，不会真正建立连接）
+  vector:
+    dimensions: ${EMBEDDING_DIMENSIONS:1024}
+    datasource:
+      driver-class-name: org.postgresql.Driver
+      url: jdbc:postgresql://${PG_HOST:localhost}:${PG_PORT:5432}/${PG_DATABASE:ai_shop_vector}
+      username: ${PG_USER:postgres}
+      password: ${PG_PASSWORD:123456}
+  ai:
+    models:
+      primary: ${AI_MODEL_PRIMARY:deepseek-chat}
+      fallback: ${AI_MODEL_FALLBACK:deepseek-chat}
+      cheap: ${AI_MODEL_CHEAP:deepseek-chat}
+    tool:
+      web-search-timeout-ms: 8000
+      web-fetch-timeout-ms: 10000
+      max-download-bytes: 20971520
+      max-pdf-rows: 200
+      user-agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 AiDiscountShop/1.0"
+      # 可选：配置后走 JSON 搜索 API（优于内置 HTML 搜索）；留空则使用内置 Bing HTML 搜索
+      search-api-url: ${SEARCH_API_URL:}
+      search-api-key: ${SEARCH_API_KEY:}
+      # 网页抓取白名单：覆盖主流电商与比价站点，满足"分析全网商品优惠"的需要
+      # 网页抓取/下载白名单：覆盖主流电商与比价站点（供"分析全网优惠"使用）
+      fetch-allow-domains:
+        - taobao.com
+        - tmall.com
+        - jd.com
+        - pinduoduo.com
+        - suning.com
+        - vip.com
+        - amazon.cn
+        - kaola.com
+        - yhd.com
+        - dangdang.com
+        - smzdm.com
+        - manmanbuy.com
+      # 资源下载白名单（resourceDownload 独立开关，与抓取白名单分开）
+      download-allow-domains:
+        - taobao.com
+        - tmall.com
+        - jd.com
+        - pinduoduo.com
+        - suning.com
+        - vip.com
+        - amazon.cn
+        - kaola.com
+        - yhd.com
+        - dangdang.com
+        - smzdm.com
+        - manmanbuy.com
+  file:
+    # 与主应用共用同一沙箱目录，保证生成的下载链接能被主应用 /api/file/{id} 读取
+    sandbox-root: ${FILE_SANDBOX:./data/files}
+    # 下载链接必须指向**主应用**的文件接口（用户点击时访问的是主应用）
+    public-base-url: ${FILE_BASE_URL:http://localhost:8080/api/file}
+    sign-secret: ${FILE_SIGN_SECRET:dev-sign-secret-change-me}
+    sign-expire-minutes: 60
+
+mybatis-plus:
+  mapper-locations: classpath*:mapper/**/*.xml
+  type-aliases-package: com.discount.ai.model.entity
+  configuration:
+    map-underscore-to-camel-case: true
+    call-setters-on-nulls: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: auto
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+logging:
+  level:
+    root: INFO
+    io.modelcontextprotocol: INFO
+    com.discount.ai: INFO

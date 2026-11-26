@@ -1,0 +1,66 @@
+# =============================================================================
+# 构建上下文忽略规则（减小上下文体积、避免把密钥/产物打进镜像）
+#
+# 【生效位置说明 / 必读】
+#   Docker 只读取「构建上下文根目录」下的 .dockerignore。
+#   本项目的构建上下文是仓库根目录（docker/Dockerfile 需要 COPY backend/），
+#   但按约束只在 docker/ 目录下创建文件，因此该文件的规则不会自动生效。
+#   启用方式（在仓库根目录执行一次）：
+#       Copy-Item docker\.dockerignore .dockerignore
+#   若使用 BuildKit，也可把它改名为 Dockerfile.dockerignore 放在本目录：
+#       Copy-Item docker\.dockerignore docker\Dockerfile.dockerignore
+#   （未启用时仅是上下文传输变大，镜像内容不受影响：运行阶段只从构建阶段
+#     拷贝 discount-ai-shop.jar，不会把上下文里的任何文件带进最终镜像。）
+# =============================================================================
+
+# ---- 本机工具链（JDK/Maven 本地仓库、构建脚本、日志，全部与本镜像无关）----
+.tools/
+**/.tools/
+
+# ---- 构建产物：容器内会重新编译，宿主机产物绝不能进上下文 ----
+**/target/
+target/
+*.class
+
+# ---- 运行时数据与下载文件（体积大且属于用户数据）----
+data/
+logs/
+downloads/
+*.pdf
+_tmp_calccheck/
+
+# ---- 前端依赖与产物（前端不在本镜像内构建）----
+**/node_modules/
+node_modules/
+**/dist/
+dist/
+.vite/
+npm-cache/
+
+# ---- 版本控制 ----
+.git/
+.gitignore
+.gitattributes
+
+# ---- 环境变量与密钥：绝不进镜像/上下文 ----
+.env
+.env.local
+.env.*.local
+
+# ---- 日志类文件 ----
+*.log
+*.err
+*.out
+
+# ---- IDE / 系统杂项 ----
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# ---- 本机调试用的小工具源码与临时清单（后端镜像不需要）----
+tools/
+docker/
+README.md
+*.md
